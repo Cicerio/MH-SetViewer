@@ -13,6 +13,23 @@ import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faFloppyDisk } from '@fortawesome/free-regular-svg-icons';
 import { faTemperatureLow } from '@fortawesome/free-solid-svg-icons';
 
+// WEAPON_SLOT_COUNT: how many weapon slots this game needs (most games: 1; MH Wilds needs 2
+// for dual-wielding). Bump this when wiring up a game that needs more than one weapon slot —
+// weaponIDs/weaponNames/weaponTypes/weaponBaseStatsList below all size themselves off this.
+const WEAPON_SLOT_COUNT = 1;
+
+// Shape of one weapon slot's flattened stats (see handleWeaponStatChange/clearWeaponBaseStats).
+const EMPTY_WEAPON_STATS = {
+  rarity: null,
+  atk: null,
+  aff: null,
+  element_type: null,
+  element_value: null,
+  def_bonus: null,
+  sharpness_block: null,
+  takumi_block: null,
+};
+
 export default function BuilderApp() {
   // Any state that has an intial value rerenders the page once.
   // selectedTab: 0 = Equipment, 1 = Stats, 2 = Skills (unused), -1 = "everything" (wide/desktop layout shows all sections at once)
@@ -28,23 +45,21 @@ export default function BuilderApp() {
   // States dealing with data
   // weaponData/armorData: full raw JSON dumps fetched from the MHRise gists (see fetchData effect below)
   const [weaponData, setWeaponData] = useState(null);
-  const [baseWeaponData, setBaseWeaponData] = useState(null);
-  // weaponID: index/id of the currently selected weapon within weaponData
-  const [weaponID, setWeaponID] = useState(null);
-  const [weaponName, setWeaponName] = useState('');
-  // weaponType: 10 = Charge Axe (this build is currently hardcoded to charge axes only, see fetchData below)
-  const [weaponType, setWeaponType] = useState(10);
-  // weaponBaseStats: flattened/simplified stats pulled from the selected weapon's raw data (populated by handleWeaponStatChange)
-  const [weaponBaseStats, setWeaponBaseStats] = useState({
-    rarity: null,
-    atk: null,
-    aff: null,
-    element_type: null,
-    element_value: null,
-    def_bonus: null,
-    sharpness_block: null,
-    takumi_block: null,
-  })
+  // weaponIDs/weaponNames/weaponTypes/weaponBaseStatsList are all parallel WEAPON_SLOT_COUNT-element
+  // arrays, one slot per equipped weapon — mirrors the armorIDs/armorNames/etc. arrays below, just
+  // sized for weapons (1 slot for most games, 2 for Wilds) instead of the fixed 5 armor slots.
+  const [weaponIDs, setWeaponIDs] = useState(Array(WEAPON_SLOT_COUNT).fill(null));
+  const [weaponNames, setWeaponNames] = useState(Array(WEAPON_SLOT_COUNT).fill(''));
+  // weaponTypes: 10 = Charge Axe (this build is currently hardcoded to charge axes only, see fetchData below)
+  const [weaponTypes, setWeaponTypes] = useState(Array(WEAPON_SLOT_COUNT).fill(10));
+  // activeWeaponSlot: which weapon slot the weapon selection popup is currently picking for —
+  // set when a WeaponBlock is clicked (see handleWeaponBlockClick), read back in handleWeaponClick.
+  const [activeWeaponSlot, setActiveWeaponSlot] = useState(0);
+  // weaponBaseStatsList: flattened/simplified stats pulled from each selected weapon's raw data
+  // (populated by handleWeaponStatChange)
+  const [weaponBaseStatsList, setWeaponBaseStatsList] = useState(
+    Array(WEAPON_SLOT_COUNT).fill(null).map(() => ({ ...EMPTY_WEAPON_STATS }))
+  );
 
   const [armorData, setArmorData] = useState(null);
   // armorIDs/armorNames/armorDefenses are all parallel 5-element arrays, one slot per equipment piece: [Head, Chest, Arm, Waist, Leg]
@@ -108,14 +123,15 @@ export default function BuilderApp() {
   })
   // sharpColor: Simply sharpness colors listed for Red to Purple.
   const sharpColor = ["Red", "Orange", "Yellow", "Green", "Blue", "White", "Purple"];
-  // maxSharpness: sharpness_block with max Handicraft applied, used by the bottom sharpness-bar row
-  // and by both rows' tooltips (see getSharpnessTooltip).
-  const maxSharpness = weaponBaseStats.sharpness_block
-    ? applyHandicraft(weaponBaseStats.sharpness_block, weaponBaseStats.takumi_block)
+  // maxSharpness: weapon slot 0's sharpness_block with max Handicraft applied, used by the bottom
+  // sharpness-bar row and by both rows' tooltips (see getSharpnessTooltip). The Stats tab only
+  // shows slot 0's stats for now — showing a second weapon's stats is a separate follow-up.
+  const maxSharpness = weaponBaseStatsList[0].sharpness_block
+    ? applyHandicraft(weaponBaseStatsList[0].sharpness_block, weaponBaseStatsList[0].takumi_block)
     : null;
 
-  // jsonCode: the "build code" string (JSON of {weaponID, armorIDs}) shown/edited in the Save/Load popup.
-  // It's kept in sync both ways: weaponID/armorIDs changes regenerate it, and pasting a new value re-parses it back into state (see effects below).
+  // jsonCode: the "build code" string (JSON of {weaponIDs, armorIDs}) shown/edited in the Save/Load popup.
+  // It's kept in sync both ways: weaponIDs/armorIDs changes regenerate it, and pasting a new value re-parses it back into state (see effects below).
   const [jsonCode, setJsonCode] = useState(null);
   /**
    * Runs once on mount: fetches the raw weapon/armor JSON data from GitHub gists,
@@ -160,17 +176,24 @@ export default function BuilderApp() {
     };
   }, []);
 /**
- * Runs whenever the weapon data loads or the selected weaponID changes:
- * looks up that weapon's base data/name and recomputes weaponBaseStats.
- * Note: the `if` condition uses the comma operator, so it only actually checks weaponID != null (weaponData != null is evaluated and discarded).
+ * Runs whenever weaponData loads or any weaponIDs slot changes: looks up each slot's weapon
+ * name/base stats and recomputes weaponNames/weaponBaseStatsList. With at most WEAPON_SLOT_COUNT
+ * (1-2) slots, recomputing all of them on any change is cheap enough that this doesn't need the
+ * changed-slot diffing the (5-slot) armor effect below uses.
  */
-  useEffect(() => { // to handle weaponID change
-    if (weaponData != null, weaponID != null) {
-      setBaseWeaponData(getWeaponBaseData(weaponData, weaponID));
-      setWeaponName(getWeaponName(weaponData, weaponID));
-      handleWeaponStatChange(weaponData, weaponID);
+  useEffect(() => { // to handle weaponIDs change
+    if (weaponData == null) {
+      return;
     }
-  }, [weaponData, weaponID]);
+    setWeaponNames(weaponIDs.map((id) => (id != null ? getWeaponName(weaponData, id) : '')));
+    weaponIDs.forEach((id, index) => {
+      if (id != null) {
+        handleWeaponStatChange(weaponData, id, index);
+      } else {
+        clearWeaponBaseStats(index);
+      }
+    });
+  }, [weaponData, weaponIDs]);
 
   /**
    * Runs whenever armorIDs changes: re-derives armorNames from the raw armorData for every slot,
@@ -245,12 +268,12 @@ export default function BuilderApp() {
     console.log("ArmorIDs changed!")
   }, [armorIDs]);
 
-  // Serializes the current build (weaponID + armorIDs) into jsonCode any time either changes,
+  // Serializes the current build (weaponIDs + armorIDs) into jsonCode any time either changes,
   // so the Save/Load popup's textarea always reflects the current build.
   useEffect(() => {
-    const jsonValue = JSON.stringify({ weaponID, armorIDs });
+    const jsonValue = JSON.stringify({ weaponIDs, armorIDs });
     setJsonCode(jsonValue);
-  }, [weaponID, armorIDs]);
+  }, [weaponIDs, armorIDs]);
 
   // Manually wires up the Copy/Paste buttons in the Save/Load popup via getElementById,
   // since those buttons live inside PopupWindow's DOM rather than being handled with normal
@@ -299,16 +322,19 @@ export default function BuilderApp() {
     }
   }, [isSaveWindowOpen]);
   /**
-   * Runs whenever jsonCode changes: parses it back into weaponID/armorIDs.
+   * Runs whenever jsonCode changes: parses it back into weaponIDs/armorIDs.
    * This is what actually applies a pasted build code (see saveJSON above), and also
    * fires harmlessly after the effect above regenerates jsonCode from the current state.
+   * Note: build codes saved before the weaponIDs array existed used a singular `weaponID`
+   * field — pasting one of those won't restore the weapon slot (jsonObject.weaponIDs would
+   * be undefined); not handled here since those codes were always "cleared on page reload" anyway.
    */
   useEffect(() => {
     if (jsonCode) {
       try {
         const jsonObject = JSON.parse(jsonCode);
         console.log(jsonObject);
-        setWeaponID(jsonObject.weaponID);
+        setWeaponIDs(jsonObject.weaponIDs);
         setArmorIDs(jsonObject.armorIDs);
         console.log(jsonObject.armorIDs);
       } catch (error) {
@@ -390,12 +416,22 @@ export default function BuilderApp() {
     setIsEquipWindowOpen(!isEquipWindowOpen);
   }
   /**
-   * Called from the weapon SelectionGrid popup when a weapon is picked.
+   * Called from the weapon SelectionGrid popup when a weapon is picked. Writes into whichever
+   * weapon slot was active when the popup was opened (see handleWeaponBlockClick below).
    * @param {number} id - Selected weapon's ID
    */
   const handleWeaponClick = (id) => {
-    setWeaponID(id);
-    console.log("Setting weapon ID to: " + id);
+    setWeaponIDs(weaponIDs.map((weaponID, i) => (i === activeWeaponSlot ? id : weaponID)));
+    console.log("Setting weapon ID to: " + id + " for slot " + activeWeaponSlot);
+    toggleWeaponWindowState();
+  }
+  /**
+   * Called when a WeaponBlock is clicked: remembers which weapon slot the popup is picking
+   * for, then opens it.
+   * @param {number} slotIndex
+   */
+  const handleWeaponBlockClick = (slotIndex) => {
+    setActiveWeaponSlot(slotIndex);
     toggleWeaponWindowState();
   }
   /**
@@ -425,17 +461,18 @@ export default function BuilderApp() {
   }
 
   /**
-   * Digs the selected weapon's stats out of the deeply nested raw JSON structure and
-   * flattens them into weaponBaseStats. The nested `base.base.base.base` chain and the
+   * Digs one weapon slot's stats out of the deeply nested raw JSON structure and flattens
+   * them into weaponBaseStatsList[slotIndex]. The nested `base.base.base.base` chain and the
    * hardcoded `.ChargeAxe` key reflect the raw MHRise data format for this weapon type
-   * (see the weaponType=10/Charge Axe note near the top of the component).
+   * (see the weaponTypes=10/Charge Axe note near its declaration above).
    * @param {object} weaponData - Full raw weapon JSON data
    * @param {number} weaponID - ID of the selected weapon
+   * @param {number} slotIndex - Which weapon slot this is for (0..WEAPON_SLOT_COUNT-1)
    */
-  const handleWeaponStatChange = (weaponData, weaponID) => {
+  const handleWeaponStatChange = (weaponData, weaponID, slotIndex) => {
     let baseWeaponData = getWeaponBaseData(weaponData, weaponID);
     if (baseWeaponData) {
-      let newBaseWeaponData = {
+      let newStats = {
         id: baseWeaponData.base.base.base.base.id.ChargeAxe,
         rarity: baseWeaponData.base.base.base.base.rare_type,
         atk: baseWeaponData.base.base.base.atk,
@@ -446,39 +483,32 @@ export default function BuilderApp() {
         sharpness_block: baseWeaponData.base.sharpness_val_list,
         takumi_block: baseWeaponData.base.takumi_val_list,
       }
-      setWeaponBaseStats(newBaseWeaponData);
+      setWeaponBaseStatsList(weaponBaseStatsList.map((stats, i) => (i === slotIndex ? newStats : stats)));
     }
   }
 
   /**
-   * Resets weaponBaseStats back to its empty/null state — used when the weapon slot is cleared.
+   * Resets weaponBaseStatsList[slotIndex] back to its empty/null state — used when that
+   * weapon slot is cleared (or has no weapon selected yet).
+   * @param {number} slotIndex
    */
-  const clearWeaponBaseStats = () => {
-    setWeaponBaseStats({
-      rarity: null,
-      atk: null,
-      aff: null,
-      element_type: null,
-      element_value: null,
-      def_bonus: null,
-      sharpness_block: null,
-      takumi_block: null,
-    });
+  const clearWeaponBaseStats = (slotIndex) => {
+    setWeaponBaseStatsList(weaponBaseStatsList.map((stats, i) => (i === slotIndex ? { ...EMPTY_WEAPON_STATS } : stats)));
   }
 
   /**
-   * Handles the "x" close button on a WeaponBlock (type=1) or ArmorBlock (type=2, equipType=slot index).
-   * Clears the corresponding weapon/armor slot.
+   * Handles the "x" close button on a WeaponBlock (type=1, equipType=weapon slot index) or
+   * ArmorBlock (type=2, equipType=armor slot index). Clears the corresponding slot.
    * @param {number} type - 1 for weapon, 2 for armor
-   * @param {number} [equipType=-1] - Armor slot index (0=Head..4=Leg), only used when type=2
+   * @param {number} [equipType=-1] - Slot index (weapon slot for type=1, 0=Head..4=Leg for type=2)
    */
   const handleCloseButton = (type, equipType = -1) => {
     // console.log("handleCloseButton was called!");
     switch (type) {
       case 1:
-        console.log("clear weapon");
-        setWeaponID(-1);
-        clearWeaponBaseStats();
+        console.log("clear weapon slot " + equipType);
+        setWeaponIDs(weaponIDs.map((id, i) => (i === equipType ? null : id)));
+        clearWeaponBaseStats(equipType);
         break;
       case 2:
         console.log("clear equipment");
@@ -542,7 +572,7 @@ export default function BuilderApp() {
    * (its button in the JSX below is commented out).
    */
   const addRandomBuild = () => {
-    setWeaponID(68);
+    setWeaponIDs(weaponIDs.map((id, i) => (i === 0 ? 68 : id)));
     const randomArmorIDs = [1, 2, 3, 4, 5]
     setArmorIDs(randomArmorIDs);
   }
@@ -594,11 +624,14 @@ export default function BuilderApp() {
           </div>
         </header>
       }
-      {/* Equipment tab: weapon slot + 5 armor slots. Clicking a block opens the matching selection popup. */}
+      {/* Equipment tab: weapon slot(s) + 5 armor slots. Clicking a block opens the matching selection popup. */}
       {(isEquipmentSelected || isEverythingSelected) && (
         <section className='gear-container'>
-          <WeaponBlock onClick={toggleWeaponWindowState} weapType={weaponType} rarity={weaponBaseStats.rarity} name={weaponName}
-            onClose={() => handleCloseButton(1)} onInfo={() => handleInfoButton(1)} />
+          {weaponIDs.map((id, index) => (
+            <WeaponBlock key={index} onClick={() => handleWeaponBlockClick(index)} weapType={weaponTypes[index]}
+              rarity={weaponBaseStatsList[index].rarity} name={weaponNames[index]}
+              onClose={() => handleCloseButton(1, index)} onInfo={() => handleInfoButton(1, index)} />
+          ))}
           <ArmorBlock armorType={"head"} name={armorNames[0]} rarity={armorRarities[0]} onClick={toggleEquipWindowState}
             onClose={() => handleCloseButton(2, 0)} onInfo={() => handleInfoButton(2, 0)} />
           <ArmorBlock armorType={"chest"} name={armorNames[1]} rarity={armorRarities[1]} onClick={toggleEquipWindowState}
@@ -611,45 +644,48 @@ export default function BuilderApp() {
             onClose={() => handleCloseButton(2, 4)} onInfo={() => handleInfoButton(2, 4)} />
         </section>
       )}
-      {/* Stats tab: computed attack/defense stats derived from weaponBaseStats and totalDefenses */}
+      {/* Stats tab: computed attack/defense stats derived from weaponBaseStatsList[0] and totalDefenses.
+          Only weapon slot 0 is shown here for now — a second weapon (Wilds-style dual wield) has
+          state to back it (weaponBaseStatsList[1]) but no Stats-tab display yet; that's a separate
+          design question (how to lay out two weapons' worth of attack/sharpness) left for later. */}
       <section className='stats-container'>
         {(isStatsSelected || isEverythingSelected) && (
           <div className='equipped-stats' >
             {/* maybe have these blocks be their own components */}
             <InfoTab header='Attack Stats'>
               <ul className='attack-stats striped'>
-                {weaponBaseStats.atk != null &&
+                {weaponBaseStatsList[0].atk != null &&
                   <li>
                     <span>Attack (Raw)</span>
-                    <span>{weaponBaseStats.atk}</span>
+                    <span>{weaponBaseStatsList[0].atk}</span>
                   </li>
                 }
-                {weaponBaseStats.aff != null &&
+                {weaponBaseStatsList[0].aff != null &&
                   <li>
                     <span>Affinity</span>
-                    <span>{weaponBaseStats.aff}%</span>
+                    <span>{weaponBaseStatsList[0].aff}%</span>
                   </li>
                 }
-                {weaponBaseStats.aff != null &&
+                {weaponBaseStatsList[0].aff != null &&
                   <li>
                     <span>Critical Damage Boost</span>
                     <span>125%</span>
                   </li>
                 }
-                {weaponBaseStats.element_type && weaponBaseStats.element_type !== "None" &&
+                {weaponBaseStatsList[0].element_type && weaponBaseStatsList[0].element_type !== "None" &&
                   <li style={{gridTemplateColumns: 'auto 60% auto'}}>
                     <span>Element:</span>
-                    <span style={{justifyItems: 'end'}}><img src={getIconURL(weaponBaseStats.element_type)} alt="Sword hilt" className='swordhilt' onError={getIconURL()}/> {weaponBaseStats.element_type}</span>
-                    <span>{weaponBaseStats.element_value}</span>
+                    <span style={{justifyItems: 'end'}}><img src={getIconURL(weaponBaseStatsList[0].element_type)} alt="Sword hilt" className='swordhilt' onError={getIconURL()}/> {weaponBaseStatsList[0].element_type}</span>
+                    <span>{weaponBaseStatsList[0].element_value}</span>
                   </li>
                 }
-                {weaponBaseStats.atk != null &&
+                {weaponBaseStatsList[0].atk != null &&
                   <li>
                     <span>True Raw</span>
-                    <span>{getTrueRawAttack(weaponBaseStats.atk, weaponBaseStats.sharpness_block)}</span>
+                    <span>{getTrueRawAttack(weaponBaseStatsList[0].atk, weaponBaseStatsList[0].sharpness_block)}</span>
                   </li>
                 }
-                {weaponBaseStats.sharpness_block != null &&
+                {weaponBaseStatsList[0].sharpness_block != null &&
                   <li className="sharpness-row">
                     <span>Sharpness</span>
                     {/* Two half-height bars stacked in the same space: the top row is current sharpness,
@@ -660,14 +696,14 @@ export default function BuilderApp() {
                       <img src={getIconURL("swordhilt")} alt="Sword hilt" className='swordhilt' onError={getIconURL()}/>
                       <div className='sharpness-bar-rows'>
                         <div className='sharpness-bar'>
-                          {weaponBaseStats.sharpness_block.map((number, index) => (
+                          {weaponBaseStatsList[0].sharpness_block.map((number, index) => (
                             <span key={index} className={`sharp-val-${index + 1}`} style={{ width: `calc(${number} * ${SHARPNESS_VW_PER_POINT_VAR})` }} title={getSharpnessTooltip(sharpColor[index], number, maxSharpness[index])}>
                             </span>
                           ))}
                         </div>
                         <div className='sharpness-bar'>
                           {maxSharpness.map((number, index) => (
-                            <span key={index} className={`sharp-val-${index + 1}`} style={{ width: `calc(${number} * ${SHARPNESS_VW_PER_POINT_VAR})` }} title={getSharpnessTooltip(sharpColor[index], weaponBaseStats.sharpness_block[index], number)}>
+                            <span key={index} className={`sharp-val-${index + 1}`} style={{ width: `calc(${number} * ${SHARPNESS_VW_PER_POINT_VAR})` }} title={getSharpnessTooltip(sharpColor[index], weaponBaseStatsList[0].sharpness_block[index], number)}>
                             </span>
                           ))}
                         </div>
@@ -682,7 +718,7 @@ export default function BuilderApp() {
               <ul className='defense-stats striped'>
                 <li>
                   <span>Defense</span>
-                  <span>{(weaponBaseStats.def_bonus ? (weaponBaseStats.def_bonus + totalDefenses.raw) : totalDefenses.raw)
+                  <span>{(weaponBaseStatsList[0].def_bonus ? (weaponBaseStatsList[0].def_bonus + totalDefenses.raw) : totalDefenses.raw)
                     + 0}</span>
                 </li>
                 <li className='element-defenses'>
